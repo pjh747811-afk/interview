@@ -13,30 +13,42 @@ import {
   transcribeInterviewAudio,
 } from './ai.ts';
 import {
+  isServerlessRuntime,
+  openSseSession,
+  parseLastEventId,
+  runServerlessSseWindow,
+  type SseSession,
+} from './sse.ts';
+import {
   createSurvey,
   createSyncWorkspace,
   exportSurveyCsv,
   getManagedSurvey,
   getPublicSurvey,
+  getResearchEventsSince,
+  getServerlessSyncPresence,
   getSyncWorkspace,
   normalizeSyncId,
   setSurveyActive,
   submitSurveyResponse,
   updateSyncWorkspace,
   type DeviceType,
+  type StoredWorkspace,
   type SurveyQuestion,
   type SyncPayload,
 } from './storage.ts';
 
 interface SyncClient {
-  res: express.Response;
+  session: SseSession;
   device: DeviceType;
 }
 
-const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.NOW_REGION);
 const syncRooms = new Map<string, Set<SyncClient>>();
 
-function getSyncPresence(workspaceId: string) {
+function getSyncPresence(workspaceId: string, activeDevice?: DeviceType, workspace?: StoredWorkspace) {
+  if (isServerlessRuntime()) {
+    return getServerlessSyncPresence(workspaceId, activeDevice, workspace);
+  }
   const clients = syncRooms.get(workspaceId);
   let pcCount = 0;
   let mobileCount = 0;
@@ -49,35 +61,43 @@ function getSyncPresence(workspaceId: string) {
   return { pcCount, mobileCount, totalConnected: pcCount + mobileCount };
 }
 
-function broadcastSync(workspaceId: string, event: string, payload: unknown) {
+function broadcastSync(workspaceId: string, event: string, payload: unknown, id?: string | number) {
   const clients = syncRooms.get(workspaceId);
   if (!clients || clients.size === 0) return;
-  const serialized = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const client of clients) {
-    try {
-      client.res.write(serialized);
-    } catch {
+    if (!client.session.sendEvent(event, payload, id)) {
       clients.delete(client);
     }
   }
 }
 
-const researchEventClients = new Set<express.Response>();
+const researchEventClients = new Set<SseSession>();
 
-function broadcastResearchEvent(event: string, payload: unknown) {
+function broadcastResearchEvent(event: string, payload: unknown, id?: string | number) {
   if (researchEventClients.size === 0) return;
-  const serialized = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const client of researchEventClients) {
-    try {
-      client.write(serialized);
-    } catch {
+    if (!client.sendEvent(event, payload, id)) {
       researchEventClients.delete(client);
     }
   }
 }
 
 export const app = express();
+app.disable('x-powered-by');
 app.use(express.json({ limit: '25mb' }));
+app.use('/api', (_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    runtime: isServerlessRuntime() ? 'serverless' : 'server',
+    timestamp: new Date().toISOString(),
+  });
+});
 
 function extractBearer(header: string | undefined): string {
   if (!header) return '';
@@ -396,32 +416,69 @@ app.get('/api/research/surveys/:id', async (req, res) => {
 });
 
 // Real-time SSE stream for survey response collection
-app.get('/api/research/events', (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  if (IS_SERVERLESS) {
-    res.write(`retry: 8000\nevent: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
-    res.end();
+app.get('/api/research/events', async (req, res) => {
+  const serverless = isServerlessRuntime();
+  const session = openSseSession(req, res, { retryMs: serverless ? 1500 : 3000 });
+  const sinceSeq = parseLastEventId(req);
+
+  let initial = { latestSeq: sinceSeq, events: [] as Awaited<ReturnType<typeof getResearchEventsSince>>['events'] };
+  try {
+    initial = await getResearchEventsSince(sinceSeq);
+  } catch {
+    // Proceed with empty snapshot; stream loop will retry on next poll
+  }
+
+  let lastSentSeq = Math.max(sinceSeq, initial.latestSeq);
+  session.sendEvent('ready', { ok: true, seq: initial.latestSeq, serverless }, initial.latestSeq);
+
+  if (sinceSeq > 0) {
+    for (const ev of initial.events) {
+      session.sendEvent(
+        ev.type,
+        {
+          surveyId: ev.surveyId,
+          responseId: ev.responseId,
+          active: ev.active,
+          createdAt: ev.createdAt,
+        },
+        ev.seq,
+      );
+      lastSentSeq = Math.max(lastSentSeq, ev.seq);
+    }
+  }
+
+  if (serverless) {
+    runServerlessSseWindow(session, {
+      onPoll: async () => {
+        const snapshot = await getResearchEventsSince(lastSentSeq);
+        for (const ev of snapshot.events) {
+          session.sendEvent(
+            ev.type,
+            {
+              surveyId: ev.surveyId,
+              responseId: ev.responseId,
+              active: ev.active,
+              createdAt: ev.createdAt,
+            },
+            ev.seq,
+          );
+          lastSentSeq = Math.max(lastSentSeq, ev.seq);
+        }
+      },
+    });
     return;
   }
 
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  researchEventClients.add(res);
-  res.write(`event: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
-
+  researchEventClients.add(session);
   const heartbeat = setInterval(() => {
-    try {
-      res.write(': ping\n\n');
-    } catch {
-      clearInterval(heartbeat);
+    if (!session.sendPing()) {
+      session.close();
     }
   }, 20000);
 
-  req.on('close', () => {
+  session.onClose(() => {
     clearInterval(heartbeat);
-    researchEventClients.delete(res);
+    researchEventClients.delete(session);
   });
 });
 
@@ -434,11 +491,15 @@ app.post('/api/research/surveys/:id/responses', async (req, res) => {
     res.status(result.status).json({ error: result.error });
     return;
   }
-  broadcastResearchEvent('survey-response', {
-    surveyId: req.params.id,
-    responseId: result.data.id,
-    createdAt: result.data.createdAt,
-  });
+  broadcastResearchEvent(
+    'survey-response',
+    {
+      surveyId: req.params.id,
+      responseId: result.data.id,
+      createdAt: result.data.createdAt,
+    },
+    result.event?.seq,
+  );
   res.status(201).json(result.data);
 });
 
@@ -478,7 +539,7 @@ app.patch('/api/research/manage/:id', async (req, res) => {
     res.status(403).json({ error: '설문 관리 키가 일치하지 않아요.' });
     return;
   }
-  broadcastResearchEvent('survey-updated', { surveyId: req.params.id, active });
+  broadcastResearchEvent('survey-updated', { surveyId: req.params.id, active }, result.event?.seq);
   res.json(result.data);
 });
 
@@ -550,7 +611,7 @@ app.post('/api/sync/create', async (req, res) => {
     const workspace = await createSyncWorkspace({ initialData, device });
     res.status(201).json({
       workspace,
-      presence: getSyncPresence(workspace.id),
+      presence: getSyncPresence(workspace.id, device, workspace),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : '연동 워크스페이스를 만들지 못했어요.';
@@ -565,9 +626,11 @@ app.get('/api/sync/:id', async (req, res) => {
     res.status(404).json({ error: '일치하는 연동 코드를 찾지 못했어요. 코드를 다시 확인해 주세요.' });
     return;
   }
+  const device: DeviceType | undefined =
+    req.query.device === 'mobile' ? 'mobile' : req.query.device === 'pc' ? 'pc' : undefined;
   res.json({
     workspace,
-    presence: getSyncPresence(workspace.id),
+    presence: getSyncPresence(workspace.id, device, workspace),
   });
 });
 
@@ -584,8 +647,13 @@ app.put('/api/sync/:id', async (req, res) => {
       return;
     }
 
-    const presence = getSyncPresence(workspace.id);
-    broadcastSync(workspace.id, 'sync', { workspace, presence, sourceClientId: clientId });
+    const presence = getSyncPresence(workspace.id, device, workspace);
+    broadcastSync(
+      workspace.id,
+      'sync',
+      { workspace, presence, sourceClientId: clientId },
+      workspace.version,
+    );
     res.json({ workspace, presence });
   } catch (error) {
     const message = error instanceof Error ? error.message : '동기화 저장에 실패했어요.';
@@ -602,44 +670,59 @@ app.get('/api/sync/:id/events', async (req, res) => {
   }
 
   const device: DeviceType = req.query.device === 'mobile' ? 'mobile' : 'pc';
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  const serverless = isServerlessRuntime();
+  const session = openSseSession(req, res, { retryMs: serverless ? 1500 : 3000 });
+  const initialPresence = getSyncPresence(id, device, workspace);
 
-  if (IS_SERVERLESS) {
-    const presence = {
-      pcCount: device === 'pc' ? 1 : 0,
-      mobileCount: device === 'mobile' ? 1 : 0,
-      totalConnected: 1,
-    };
-    res.write(`retry: 6000\nevent: init\ndata: ${JSON.stringify({ workspace, presence })}\n\n`);
-    res.end();
+  session.sendEvent('init', { workspace, presence: initialPresence }, workspace.version);
+
+  if (serverless) {
+    let lastSentVersion = workspace.version;
+    let lastPresenceSig = `${initialPresence.pcCount}:${initialPresence.mobileCount}`;
+
+    runServerlessSseWindow(session, {
+      onPoll: async () => {
+        const latest = await getSyncWorkspace(id);
+        if (!latest) {
+          session.close();
+          return;
+        }
+        const nextPresence = getSyncPresence(id, device, latest);
+        const nextPresenceSig = `${nextPresence.pcCount}:${nextPresence.mobileCount}`;
+        if (latest.version > lastSentVersion) {
+          lastSentVersion = latest.version;
+          lastPresenceSig = nextPresenceSig;
+          session.sendEvent(
+            'sync',
+            { workspace: latest, presence: nextPresence },
+            latest.version,
+          );
+        } else if (nextPresenceSig !== lastPresenceSig) {
+          lastPresenceSig = nextPresenceSig;
+          session.sendEvent('presence', { presence: nextPresence });
+        }
+      },
+    });
     return;
   }
-
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
 
   let room = syncRooms.get(id);
   if (!room) {
     room = new Set();
     syncRooms.set(id, room);
   }
-  const client: SyncClient = { res, device };
+  const client: SyncClient = { session, device };
   room.add(client);
 
-  const presence = getSyncPresence(id);
-  res.write(`event: init\ndata: ${JSON.stringify({ workspace, presence })}\n\n`);
-  broadcastSync(id, 'presence', { presence });
+  broadcastSync(id, 'presence', { presence: getSyncPresence(id) });
 
   const heartbeat = setInterval(() => {
-    try {
-      res.write(': ping\n\n');
-    } catch {
-      clearInterval(heartbeat);
+    if (!session.sendPing()) {
+      session.close();
     }
   }, 20000);
 
-  req.on('close', () => {
+  session.onClose(() => {
     clearInterval(heartbeat);
     room?.delete(client);
     if (room && room.size === 0) {
@@ -656,3 +739,35 @@ app.use('/api', (req, res) => {
     error: `요청한 API 경로(${req.method} ${req.originalUrl})를 찾을 수 없어요.`,
   });
 });
+
+// Ensure Express errors on /api/* always serialize as JSON instead of HTML error pages
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction,
+  ) => {
+    if (res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 500;
+    const message =
+      status === 400 && err instanceof SyntaxError
+        ? '요청 JSON 형식이 올바르지 않아요.'
+        : err instanceof Error && err.message
+        ? err.message
+        : '서버 요청 처리 중 오류가 발생했어요.';
+    if (req.originalUrl.startsWith('/api')) {
+      res.status(status).json({ error: message });
+      return;
+    }
+    res.status(status).send(message);
+  },
+);

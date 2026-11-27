@@ -114,6 +114,8 @@ export function useSurveys() {
   // Real-time server SSE subscription so responses from other tabs/mobile/devices appear immediately
   useEffect(() => {
     if (!keys.length || typeof EventSource === 'undefined') return;
+    let plannedReconnect = false;
+    let hadUnexpectedError = false;
     const es = new EventSource(`${base}/events`);
     const triggerRefresh = (ev: MessageEvent) => {
       try {
@@ -124,6 +126,23 @@ export function useSurveys() {
       } catch {
         setRefresh((r) => ({ seq: r.seq + 1, silent: true }));
       }
+    };
+    es.onopen = () => {
+      plannedReconnect = false;
+      if (hadUnexpectedError) {
+        hadUnexpectedError = false;
+        setRefresh((r) => ({ seq: r.seq + 1, silent: true }));
+      }
+    };
+    es.addEventListener('reconnect', () => {
+      plannedReconnect = true;
+    });
+    es.onerror = () => {
+      if (plannedReconnect) {
+        plannedReconnect = false;
+        return;
+      }
+      hadUnexpectedError = true;
     };
     es.addEventListener('survey-response', triggerRefresh);
     es.addEventListener('survey-updated', triggerRefresh);

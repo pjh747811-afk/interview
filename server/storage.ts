@@ -54,10 +54,21 @@ export interface StoredWorkspace {
   data: SyncPayload;
 }
 
+export interface ResearchEventRecord {
+  seq: number;
+  type: 'survey-response' | 'survey-updated';
+  surveyId: string;
+  responseId?: string;
+  active?: boolean;
+  createdAt: string;
+}
+
 interface ResearchDatabase {
   surveys: StoredSurvey[];
   responses: StoredResponse[];
   workspaces?: Record<string, StoredWorkspace>;
+  eventSeq?: number;
+  events?: ResearchEventRecord[];
 }
 
 const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.NOW_REGION);
@@ -82,7 +93,22 @@ function normalizeDb(parsed: Partial<ResearchDatabase> | null | undefined): Rese
     responses: Array.isArray(parsed?.responses) ? parsed.responses : [],
     workspaces:
       parsed?.workspaces && typeof parsed.workspaces === 'object' ? parsed.workspaces : {},
+    eventSeq: typeof parsed?.eventSeq === 'number' && Number.isFinite(parsed.eventSeq) ? parsed.eventSeq : 0,
+    events: Array.isArray(parsed?.events) ? parsed.events.slice(-50) : [],
   };
+}
+
+function appendResearchEvent(
+  db: ResearchDatabase,
+  event: Omit<ResearchEventRecord, 'seq'>,
+): ResearchEventRecord {
+  const nextSeq = (db.eventSeq ?? 0) + 1;
+  db.eventSeq = nextSeq;
+  const record: ResearchEventRecord = { seq: nextSeq, ...event };
+  const list = Array.isArray(db.events) ? db.events : [];
+  list.push(record);
+  db.events = list.slice(-50);
+  return record;
 }
 
 function ensureDir(): boolean {
@@ -271,8 +297,14 @@ export async function setSurveyActive(id: string, ownerKey: string, active: bool
     if (!survey) return { status: 404 as const };
     if (!verifyOwnerKey(ownerKey, survey.ownerHash)) return { status: 403 as const };
     survey.active = active;
+    const event = appendResearchEvent(db, {
+      type: 'survey-updated',
+      surveyId: id,
+      active,
+      createdAt: new Date().toISOString(),
+    });
     const { ownerHash: _, ...rest } = survey;
-    return { status: 200 as const, data: rest };
+    return { status: 200 as const, data: rest, event };
   });
 }
 
@@ -315,8 +347,24 @@ export async function submitSurveyResponse(
       createdAt: new Date().toISOString(),
     };
     db.responses.push(response);
-    return { status: 201 as const, data: { id: response.id, createdAt: response.createdAt } };
+    const event = appendResearchEvent(db, {
+      type: 'survey-response',
+      surveyId: id,
+      responseId: response.id,
+      createdAt: response.createdAt,
+    });
+    return { status: 201 as const, data: { id: response.id, createdAt: response.createdAt }, event };
   });
+}
+
+export async function getResearchEventsSince(sinceSeq: number): Promise<{
+  latestSeq: number;
+  events: ResearchEventRecord[];
+}> {
+  const db = await readDb();
+  const latestSeq = db.eventSeq ?? 0;
+  const events = (db.events ?? []).filter((e) => e.seq > sinceSeq);
+  return { latestSeq, events };
 }
 
 function escapeCsvCell(value: unknown): string {
@@ -435,4 +483,32 @@ export async function updateSyncWorkspace(
     db.workspaces[id] = next;
     return next;
   });
+}
+
+const serverlessPresenceCache = new Map<string, { pcAt: number; mobileAt: number }>();
+
+export function getServerlessSyncPresence(
+  workspaceId: string,
+  activeDevice?: DeviceType,
+  workspace?: StoredWorkspace,
+): { pcCount: number; mobileCount: number; totalConnected: number } {
+  const now = Date.now();
+  const ttlMs = 30000;
+  const entry = serverlessPresenceCache.get(workspaceId) ?? { pcAt: 0, mobileAt: 0 };
+  if (activeDevice === 'mobile') entry.mobileAt = now;
+  if (activeDevice === 'pc') entry.pcAt = now;
+  if (workspace) {
+    const updatedMs = Date.parse(workspace.updatedAt);
+    if (Number.isFinite(updatedMs) && now - updatedMs < ttlMs) {
+      if (workspace.updatedByDevice === 'mobile') {
+        entry.mobileAt = Math.max(entry.mobileAt, updatedMs);
+      } else {
+        entry.pcAt = Math.max(entry.pcAt, updatedMs);
+      }
+    }
+  }
+  serverlessPresenceCache.set(workspaceId, entry);
+  const pcCount = now - entry.pcAt < ttlMs ? 1 : 0;
+  const mobileCount = now - entry.mobileAt < ttlMs ? 1 : 0;
+  return { pcCount, mobileCount, totalConnected: pcCount + mobileCount };
 }

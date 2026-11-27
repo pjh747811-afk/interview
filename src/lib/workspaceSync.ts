@@ -244,7 +244,9 @@ export function useWorkspaceSync({
     setBusy(true);
     setSyncError('');
     try {
-      const res = await api<{ workspace: StoredWorkspace; presence: SyncPresence }>(`/api/sync/${code}`);
+      const res = await api<{ workspace: StoredWorkspace; presence: SyncPresence }>(
+        `/api/sync/${code}?device=${detectDeviceType()}`,
+      );
       lastVersionRef.current = res.workspace.version;
       applyRemoteSyncPayload(res.workspace.data);
       if (applyView && res.workspace.data.activeView && onRemoteViewChangeRef.current) {
@@ -309,17 +311,28 @@ export function useWorkspaceSync({
   useEffect(() => {
     if (!syncId) return;
     let closed = false;
+    let plannedReconnect = false;
     const es = new EventSource(`/api/sync/${encodeURIComponent(syncId)}/events?device=${deviceType}`);
 
     es.onopen = () => {
       if (closed) return;
+      plannedReconnect = false;
       setConnected(true);
       setReconnecting(false);
       setSyncError('');
     };
 
+    es.addEventListener('reconnect', () => {
+      if (closed) return;
+      plannedReconnect = true;
+    });
+
     es.onerror = () => {
       if (closed) return;
+      if (plannedReconnect) {
+        plannedReconnect = false;
+        return;
+      }
       setConnected(false);
       setReconnecting(true);
     };
