@@ -20,7 +20,7 @@ function getAiClient(): GoogleGenAI {
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new AiApiError(
       503,
-      'GEMINI_API_KEY가 설정되지 않았습니다. Settings > Secrets 패널에서 API 키를 확인해 주세요.',
+      'GEMINI_API_KEY가 설정되지 않았습니다. Vercel Environment Variables 또는 AI Studio Secrets 패널에서 GEMINI_API_KEY를 설정해 주세요.',
     );
   }
   return new GoogleGenAI({
@@ -741,7 +741,7 @@ export async function transcribeInterviewAudio(input: {
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new AiApiError(
       503,
-      'GEMINI_API_KEY가 설정되지 않았습니다. Settings > Secrets 패널에서 API 키를 확인해 주세요.',
+      'GEMINI_API_KEY가 설정되지 않았습니다. Vercel Environment Variables 또는 AI Studio Secrets 패널에서 GEMINI_API_KEY를 설정해 주세요.',
     );
   }
   const aiV1Beta = new GoogleGenAI({

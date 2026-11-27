@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 export type QuestionType = 'text' | 'choice' | 'scale';
@@ -59,33 +60,129 @@ interface ResearchDatabase {
   workspaces?: Record<string, StoredWorkspace>;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const DB_FILE = path.join(DATA_DIR, 'research-db.json');
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.NOW_REGION);
+const LOCAL_DATA_DIR = path.resolve(process.cwd(), '.data');
+const TMP_DATA_DIR = path.join(os.tmpdir(), 'researchlab-data');
+let activeDataDir = IS_VERCEL ? TMP_DATA_DIR : LOCAL_DATA_DIR;
 
+function getDbFilePath(): string {
+  return path.join(activeDataDir, 'research-db.json');
+}
+
+const KV_URL = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
+const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const KV_KEY = 'researchlab:db:v1';
+
+let memoryDb: ResearchDatabase | null = null;
 let writeChain: Promise<void> = Promise.resolve();
 
-function ensureDir() {
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
+function normalizeDb(parsed: Partial<ResearchDatabase> | null | undefined): ResearchDatabase {
+  return {
+    surveys: Array.isArray(parsed?.surveys) ? parsed.surveys : [],
+    responses: Array.isArray(parsed?.responses) ? parsed.responses : [],
+    workspaces:
+      parsed?.workspaces && typeof parsed.workspaces === 'object' ? parsed.workspaces : {},
+  };
+}
+
+function ensureDir(): boolean {
+  try {
+    if (!existsSync(activeDataDir)) {
+      mkdirSync(activeDataDir, { recursive: true });
+    }
+    return true;
+  } catch {
+    if (activeDataDir !== TMP_DATA_DIR) {
+      activeDataDir = TMP_DATA_DIR;
+      try {
+        if (!existsSync(activeDataDir)) {
+          mkdirSync(activeDataDir, { recursive: true });
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+}
+
+async function readFromKv(): Promise<ResearchDatabase | null> {
+  if (!KV_URL || !KV_TOKEN) return null;
+  try {
+    const res = await fetch(`${KV_URL}/get/${encodeURIComponent(KV_KEY)}`, {
+      headers: { Authorization: `Bearer ${KV_TOKEN}` },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { result?: unknown };
+    if (!json.result) return null;
+    const rawParsed = typeof json.result === 'string' ? JSON.parse(json.result) : json.result;
+    const obj = typeof rawParsed === 'string' ? JSON.parse(rawParsed) : rawParsed;
+    return normalizeDb(obj as Partial<ResearchDatabase>);
+  } catch {
+    return null;
+  }
+}
+
+async function writeToKv(db: ResearchDatabase): Promise<void> {
+  if (!KV_URL || !KV_TOKEN) return;
+  try {
+    await fetch(`${KV_URL}/set/${encodeURIComponent(KV_KEY)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${KV_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(db),
+    });
+  } catch {
+    // Ignore KV network failure; local/tmp cache remains available
   }
 }
 
 async function readDb(): Promise<ResearchDatabase> {
-  ensureDir();
-  if (!existsSync(DB_FILE)) {
-    return { surveys: [], responses: [], workspaces: {} };
+  const kvData = await readFromKv();
+  if (kvData) {
+    memoryDb = kvData;
+    return kvData;
   }
+
+  ensureDir();
+  const dbFile = getDbFilePath();
+  if (existsSync(dbFile)) {
+    try {
+      const raw = await readFile(dbFile, 'utf8');
+      const parsed = normalizeDb(JSON.parse(raw) as Partial<ResearchDatabase>);
+      memoryDb = parsed;
+      return parsed;
+    } catch {
+      // Fall through to memory cache / empty DB
+    }
+  }
+  if (memoryDb) {
+    return memoryDb;
+  }
+  return { surveys: [], responses: [], workspaces: {} };
+}
+
+async function persistDbToDisk(db: ResearchDatabase): Promise<void> {
+  const serialized = JSON.stringify(db, null, 2);
+  if (!ensureDir()) return;
+  const writeOnce = async () => {
+    const dbFile = getDbFilePath();
+    const tmpFile = `${dbFile}.${randomBytes(6).toString('hex')}.tmp`;
+    await writeFile(tmpFile, serialized, 'utf8');
+    await rename(tmpFile, dbFile);
+  };
   try {
-    const raw = await readFile(DB_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<ResearchDatabase>;
-    return {
-      surveys: Array.isArray(parsed.surveys) ? parsed.surveys : [],
-      responses: Array.isArray(parsed.responses) ? parsed.responses : [],
-      workspaces:
-        parsed.workspaces && typeof parsed.workspaces === 'object' ? parsed.workspaces : {},
-    };
+    await writeOnce();
   } catch {
-    return { surveys: [], responses: [], workspaces: {} };
+    if (activeDataDir !== TMP_DATA_DIR) {
+      activeDataDir = TMP_DATA_DIR;
+      if (ensureDir()) {
+        await writeOnce().catch(() => {});
+      }
+    }
   }
 }
 
@@ -94,10 +191,9 @@ async function mutateDb<T>(fn: (db: ResearchDatabase) => Promise<T> | T): Promis
   const run = async () => {
     const db = await readDb();
     result = await fn(db);
-    ensureDir();
-    const tmpFile = `${DB_FILE}.${randomBytes(6).toString('hex')}.tmp`;
-    await writeFile(tmpFile, JSON.stringify(db, null, 2), 'utf8');
-    await rename(tmpFile, DB_FILE);
+    memoryDb = db;
+    await persistDbToDisk(db);
+    await writeToKv(db);
   };
   writeChain = writeChain.then(run, run);
   await writeChain;
