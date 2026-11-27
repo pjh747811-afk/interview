@@ -1,5 +1,13 @@
 import { jsPDF } from 'jspdf';
-import { types, type SurveyAnalysis, type SurveySummary } from './research';
+import {
+  getScaleMax,
+  isOptionQuestionType,
+  isScaleQuestionType,
+  isTextQuestionType,
+  types,
+  type SurveyAnalysis,
+  type SurveySummary,
+} from './research';
 import type {
   ExtractedKeyword,
   QuestionDistribution,
@@ -268,9 +276,9 @@ export async function exportSurveyPdfReport(input: ExportSurveyPdfInput): Promis
     {
       label: '문항 구성',
       value: `${summary.questions.length}문항`,
-      sub: `객관 ${summary.questions.filter((q) => q.type === 'choice').length} · 척도 ${
-        summary.questions.filter((q) => q.type === 'scale').length
-      } · 서술 ${summary.questions.filter((q) => q.type === 'text').length}`,
+      sub: `선택 ${summary.questions.filter((q) => isOptionQuestionType(q.type)).length} · 척도 ${
+        summary.questions.filter((q) => isScaleQuestionType(q.type)).length
+      } · 서술 ${summary.questions.filter((q) => isTextQuestionType(q.type)).length}`,
       accent: '#22213a',
     },
     {
@@ -493,7 +501,7 @@ export async function exportSurveyPdfReport(input: ExportSurveyPdfInput): Promis
   doc.drawSectionTitle(`${distSectionNum}. 전체 문항별 응답 요약`);
 
   for (const dist of distributions) {
-    const isText = dist.type === 'text';
+    const isText = isTextQuestionType(dist.type);
     const samples = (dist.textSamples ?? []).slice(0, 5);
     const barRows = isText ? samples.length : dist.buckets.length;
     const estH = 74 + Math.max(1, barRows) * 34 + 24;
@@ -516,8 +524,9 @@ export async function exportSurveyPdfReport(input: ExportSurveyPdfInput): Promis
 
     ctx().font = `600 15px ${FONT_STACK}`;
     ctx().fillStyle = '#4d30cf';
+    const scaleMax = dist.scaleMax ?? getScaleMax(dist.type);
     const meta = `${types[dist.type]} · 응답 ${dist.answeredCount}/${dist.totalCount}건${
-      dist.type === 'scale' && dist.averageScore ? ` · 평균 ${dist.averageScore.toFixed(2)}점` : ''
+      isScaleQuestionType(dist.type) && dist.averageScore ? ` · 평균 ${dist.averageScore.toFixed(2)}/${scaleMax}점` : ''
     }`;
     ctx().fillText(meta, MARGIN_X + 20, curY + 2);
     curY += 26;

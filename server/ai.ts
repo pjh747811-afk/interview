@@ -1,5 +1,10 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import type { SurveyQuestion } from './storage.ts';
+import {
+  ALL_QUESTION_TYPES,
+  isOptionQuestionType,
+  type QuestionType,
+  type SurveyQuestion,
+} from './storage.ts';
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
@@ -15,14 +20,24 @@ export class AiApiError extends Error {
   }
 }
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+export function isGeminiApiKeyConfigured(): boolean {
+  const raw = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  return Boolean(raw && raw !== 'MY_GEMINI_API_KEY');
+}
+
+function resolveGeminiApiKey(): string {
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new AiApiError(
       503,
       'GEMINI_API_KEY가 설정되지 않았습니다. Vercel Environment Variables 또는 AI Studio Secrets 패널에서 GEMINI_API_KEY를 설정해 주세요.',
     );
   }
+  return apiKey;
+}
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = resolveGeminiApiKey();
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -557,29 +572,48 @@ export async function analyzeInterviewContent(input: {
 
 export async function generateSurveyFromItem(input: {
   item: string;
+  purpose?: string;
   audience?: string;
+  coreContent?: string;
   goal?: string;
-}): Promise<{ title: string; intro: string; questions: SurveyQuestion[] }> {
+  questionCount?: number;
+}): Promise<{ title: string; description: string; intro: string; outro: string; questions: SurveyQuestion[] }> {
+  const count = Math.max(4, Math.min(12, Math.round(Number(input.questionCount) || 6)));
+  const subject = input.item || input.purpose || '';
   const prompt = [
     '당신은 타겟 유저 대상 고객검증·연구 설문 설계 전문가입니다.',
-    '아래 아이템을 검증하기 위해 타겟 유저에게 배포하고 데이터를 수집할 수 있는 설문 제목, 참여 안내(동의 문구), 그리고 설문 문항 6개를 만들어 주세요.',
+    `아래 조사 정보를 바탕으로 타겟 유저에게 배포하고 데이터를 수집할 수 있는 설문 제목, 목적 설명, 시작 안내문, 종료 안내문, 그리고 설문 문항 ${count}개를 만들어 주세요.`,
     '',
-    `[검증할 아이템]: ${input.item}`,
-    input.audience ? `[타겟 유저]: ${input.audience}` : '',
-    input.goal ? `[설문 목적]: ${input.goal}` : '',
+    subject ? `[아이템 / 조사 주제]: ${subject}` : '',
+    input.purpose ? `[조사 목적]: ${input.purpose}` : '',
+    input.audience ? `[조사 대상]: ${input.audience}` : '',
+    input.coreContent ? `[핵심 조사 내용]: ${input.coreContent}` : '',
+    input.goal ? `[세부 목표]: ${input.goal}` : '',
     '',
     '작성 규칙:',
     '- title: 참여자가 거부감 없이 응답할 수 있는 명확한 설문 제목 (50자 이내)',
-    '- intro: 설문 목적, 예상 소요 시간(약 2~3분), 익명·자발적 참여 및 연구 외 미사용 안내를 포함한 자연스러운 안내문',
-    '- questions: 6문항을 생성하며, 스크리닝/경험/대안(choice), 불편 정도/의향(scale), 구체적 맥락(text)이 균형 있게 섞이도록 하세요.',
-    '- type이 "choice"면 options에 3~5개의 명확한 선택지를 넣고, "text"나 "scale"이면 options는 []로 두세요.',
+    '- description: 설문의 핵심 목적과 배경 요약 (2문장 이내)',
+    '- intro: 설문 목적, 예상 소요 시간(약 2~3분), 익명·자발적 참여 및 연구 외 미사용 안내를 포함한 자연스러운 시작 안내문',
+    '- outro: 참여에 대한 감사 인사와 응답 활용 안내를 담은 종료 안내문',
+    `- questions: 정확히 ${count}문항을 생성하세요. 문항 유형은 다음 8가지 중 가장 적합한 것을 균형 있게 섞으세요:`,
+    '  * choice (객관식 단일 선택 — options 3~5개)',
+    '  * multiple_choice (객관식 복수 선택 — options 3~6개)',
+    '  * short_text (주관식 단답형 — options [])',
+    '  * text (주관식 장문형 — options [])',
+    '  * scale (5점 리커트 척도 — options [])',
+    '  * likert_7 (7점 리커트 척도 — options [])',
+    '  * satisfaction (만족도 평가 — options [])',
+    '  * ranking (순위 선택 — options 3~5개)',
+    '- 선택형(choice, multiple_choice, ranking)은 반드시 options에 3~5개의 명확한 선택지를 넣고, 그 외 유형은 options를 []로 두세요.',
   ]
     .filter(Boolean)
     .join('\n');
 
   const parsed = await callGeminiJson<{
     title: string;
+    description?: string;
     intro: string;
+    outro?: string;
     questions: Array<{ label: string; type: string; required: boolean; options: string[] }>;
   }>({
     contents: prompt,
@@ -588,14 +622,20 @@ export async function generateSurveyFromItem(input: {
       type: Type.OBJECT,
       properties: {
         title: { type: Type.STRING },
+        description: { type: Type.STRING },
         intro: { type: Type.STRING },
+        outro: { type: Type.STRING },
         questions: {
           type: Type.ARRAY,
           items: {
             type: Type.OBJECT,
             properties: {
               label: { type: Type.STRING },
-              type: { type: Type.STRING, description: 'text, choice, scale 중 하나' },
+              type: {
+                type: Type.STRING,
+                description:
+                  'choice, multiple_choice, short_text, text, scale, likert_7, satisfaction, ranking 중 하나',
+              },
               required: { type: Type.BOOLEAN },
               options: { type: Type.ARRAY, items: { type: Type.STRING } },
             },
@@ -608,18 +648,26 @@ export async function generateSurveyFromItem(input: {
   });
 
   const cleanTitle = String(parsed.title ?? '').trim().slice(0, 100);
+  const cleanDescription = String(parsed.description ?? '').trim().slice(0, 500);
   const cleanIntro = String(parsed.intro ?? '').trim().slice(0, 2000);
-  const normalizedQuestions = normalizeQuestions(Array.isArray(parsed.questions) ? parsed.questions : []).slice(0, 10);
+  const cleanOutro = String(parsed.outro ?? '').trim().slice(0, 1000);
+  const normalizedQuestions = normalizeQuestions(
+    Array.isArray(parsed.questions) ? parsed.questions : [],
+  ).slice(0, 12);
 
   if (normalizedQuestions.length === 0) {
     throw new AiApiError(502, '설문 문항을 충분히 생성하지 못했어요. 다시 시도해 주세요.');
   }
 
   return {
-    title: cleanTitle || `${input.item.trim().slice(0, 36)} · 고객검증 설문`,
+    title: cleanTitle || `${subject.trim().slice(0, 36)} · 고객검증 설문`,
+    description: cleanDescription || (input.purpose || input.coreContent || '').trim().slice(0, 300),
     intro:
       cleanIntro ||
       '안녕하세요. 서비스 개선 및 고객 경험 검증을 위한 짧은 설문(약 2~3분 소요)입니다. 모든 응답은 연구 목적 외에는 사용되지 않으며, 원하실 경우 언제든 참여를 중단하실 수 있습니다.',
+    outro:
+      cleanOutro ||
+      '설문에 소중한 시간을 내어 참여해 주셔서 진심으로 감사드립니다. 제출해 주신 의견은 서비스 개선에 소중하게 반영하겠습니다.',
     questions: normalizedQuestions,
   };
 }
@@ -715,18 +763,19 @@ function normalizeQuestions(
   return raw
     .filter((q) => q && typeof q.label === 'string' && q.label.trim().length > 0)
     .map((q) => {
-      const normalizedType =
-        q.type === 'choice' || q.type === 'scale' || q.type === 'text' ? q.type : 'text';
+      const normalizedType: QuestionType = (ALL_QUESTION_TYPES as readonly string[]).includes(q.type)
+        ? (q.type as QuestionType)
+        : 'text';
       const cleanedOptions = Array.isArray(q.options)
         ? q.options.map((o) => String(o).trim()).filter(Boolean).slice(0, 10)
         : [];
-      const finalType =
-        normalizedType === 'choice' && cleanedOptions.length < 2 ? 'text' : normalizedType;
+      const finalType: QuestionType =
+        isOptionQuestionType(normalizedType) && cleanedOptions.length < 2 ? 'text' : normalizedType;
       return {
         label: q.label.trim().slice(0, 220),
         type: finalType,
         required: q.required !== false,
-        options: finalType === 'choice' ? cleanedOptions : [],
+        options: isOptionQuestionType(finalType) ? cleanedOptions : [],
       };
     });
 }
@@ -737,13 +786,7 @@ export async function transcribeInterviewAudio(input: {
   question?: string;
   personName?: string;
 }): Promise<{ transcript: string; model: string }> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new AiApiError(
-      503,
-      'GEMINI_API_KEY가 설정되지 않았습니다. Vercel Environment Variables 또는 AI Studio Secrets 패널에서 GEMINI_API_KEY를 설정해 주세요.',
-    );
-  }
+  const apiKey = resolveGeminiApiKey();
   const aiV1Beta = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',

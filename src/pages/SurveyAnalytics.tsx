@@ -21,6 +21,10 @@ import { api, demoStore } from '../lib/api';
 import { exportSurveyPdfReport } from '../lib/pdfReport';
 import { exportSurveyAnalyticsCsv, exportSurveyRawResponsesCsv } from '../lib/researchCsv';
 import {
+  getScaleMax,
+  isOptionQuestionType,
+  isScaleQuestionType,
+  isTextQuestionType,
   types,
   type SurveyAnalysis,
   type SurveyKey,
@@ -144,7 +148,9 @@ export function SurveyAnalytics({ state }: { state: ReturnType<typeof useSurveys
   useEffect(() => {
     if (!distributions.length) return;
     if (selectedQuestionIdx >= distributions.length) {
-      const firstQuant = distributions.findIndex((d) => d.type === 'choice' || d.type === 'scale');
+      const firstQuant = distributions.findIndex(
+        (d) => isOptionQuestionType(d.type) || isScaleQuestionType(d.type),
+      );
       setSelectedQuestionIdx(firstQuant >= 0 ? firstQuant : 0);
     }
   }, [distributions, selectedQuestionIdx]);
@@ -453,8 +459,8 @@ export function SurveyAnalytics({ state }: { state: ReturnType<typeof useSurveys
                 {summary.count}
                 <small className="ml-1 text-[14px] font-semibold text-[#565570]">건</small>
               </span>
-              <span className={`mt-1 block text-[13px] font-bold ${summary.active ? 'text-[#14674d]' : 'text-[#565570]'}`}>
-                {summary.active ? '응답 접수 중' : '접수 종료됨'}
+              <span className={`mt-1 block text-[13px] font-bold ${summary.isDraft ? 'text-[#8b4d17]' : summary.active ? 'text-[#14674d]' : 'text-[#565570]'}`}>
+                {summary.isDraft ? '임시저장(미배포)' : summary.active ? '응답 접수 중' : '접수 종료됨'}
               </span>
             </div>
 
@@ -465,14 +471,14 @@ export function SurveyAnalytics({ state }: { state: ReturnType<typeof useSurveys
                 <small className="ml-1 text-[14px] font-semibold text-[#565570]">문항</small>
               </span>
               <span className="tnum mt-1 block text-[13px] text-[#565570]">
-                객관식 {summary.questions.filter((q) => q.type === 'choice').length} · 척도{' '}
-                {summary.questions.filter((q) => q.type === 'scale').length} · 서술{' '}
-                {summary.questions.filter((q) => q.type === 'text').length}
+                선택·순위 {summary.questions.filter((q) => isOptionQuestionType(q.type)).length} · 척도·만족{' '}
+                {summary.questions.filter((q) => isScaleQuestionType(q.type)).length} · 서술{' '}
+                {summary.questions.filter((q) => isTextQuestionType(q.type)).length}
               </span>
             </div>
 
             <div className={`${saasUi.card} px-5 py-4`}>
-              <span className="block text-[14px] font-semibold text-[#565570]">5점 척도 전체 평균</span>
+              <span className="block text-[14px] font-semibold text-[#565570]">척도 · 만족도 평균</span>
               <span className="tnum mt-1.5 block font-display text-[28px] font-extrabold text-[#4c2ee6]">
                 {overallScaleAvg !== null ? overallScaleAvg.toFixed(2) : '—'}
                 {overallScaleAvg !== null && (
@@ -480,7 +486,7 @@ export function SurveyAnalytics({ state }: { state: ReturnType<typeof useSurveys
                 )}
               </span>
               <span className="mt-1 block text-[13px] text-[#565570]">
-                {overallScaleAvg !== null ? '척도 문항 기준 평균 점수' : '척도형 문항 없음'}
+                {overallScaleAvg !== null ? '척도·만족도 문항 5점 환산 평균' : '척도형 문항 없음'}
               </span>
             </div>
 
@@ -510,8 +516,8 @@ export function SurveyAnalytics({ state }: { state: ReturnType<typeof useSurveys
               {activeDistribution && (
                 <span className="tnum text-[14px] font-semibold text-[#4125cc]">
                   {types[activeDistribution.type]} · 응답 {activeDistribution.answeredCount}/{activeDistribution.totalCount}건
-                  {activeDistribution.type === 'scale' && activeDistribution.averageScore
-                    ? ` · 평균 ${activeDistribution.averageScore.toFixed(2)}점`
+                  {isScaleQuestionType(activeDistribution.type) && activeDistribution.averageScore
+                    ? ` · 평균 ${activeDistribution.averageScore.toFixed(2)} / ${activeDistribution.scaleMax ?? getScaleMax(activeDistribution.type)}점`
                     : ''}
                 </span>
               )}
@@ -548,17 +554,36 @@ export function SurveyAnalytics({ state }: { state: ReturnType<typeof useSurveys
                     Q{activeDistribution.questionIndex + 1}. {activeDistribution.label}
                   </h3>
                   <DistributionBarChart buckets={activeDistribution.buckets} externalRef={barSvgRef} />
+                  {activeDistribution.type === 'ranking' && activeDistribution.rankingStats && activeDistribution.rankingStats.length > 0 && (
+                    <div className="mt-3 grid gap-1.5 rounded-xl border border-[#e6e3f0] bg-[#f8f7fc] p-3.5 text-[14px]">
+                      <b className="text-[#4125cc]">항목별 평균 순위 및 1순위 선택 빈도</b>
+                      <div className="grid gap-1 sm:grid-cols-2">
+                        {activeDistribution.rankingStats.map((st, rIdx) => (
+                          <div key={st.option} className="tnum flex items-center justify-between rounded-lg bg-white px-3 py-1.5">
+                            <span className="truncate font-medium text-[#17162b]">
+                              {rIdx + 1}. {st.option}
+                            </span>
+                            <span className="shrink-0 font-mono text-[13px] font-semibold text-[#565570]">
+                              평균 {st.averageRank || '-'}위 · 1순위 {st.firstPlaceCount}건
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div className="min-w-0 rounded-xl border border-[#e6e3f0] bg-[#f8f7fc] p-4 sm:p-5">
-                  <h3 className="mb-2 text-[14px] font-bold text-[#565570]">응답 비율 분포</h3>
+                  <h3 className="mb-2 text-[14px] font-bold text-[#565570]">
+                    {activeDistribution.type === 'ranking' ? '1순위 선택 비율 분포' : '응답 비율 분포'}
+                  </h3>
                   <DistributionDonutChart
                     buckets={activeDistribution.buckets}
                     centerValue={
-                      activeDistribution.type === 'scale' && activeDistribution.averageScore
+                      isScaleQuestionType(activeDistribution.type) && activeDistribution.averageScore
                         ? activeDistribution.averageScore.toFixed(1)
                         : String(activeDistribution.answeredCount)
                     }
-                    centerLabel={activeDistribution.type === 'scale' ? '평균 점수' : '응답 수'}
+                    centerLabel={isScaleQuestionType(activeDistribution.type) ? '평균 점수' : '응답 수'}
                     externalRef={donutSvgRef}
                   />
                 </div>

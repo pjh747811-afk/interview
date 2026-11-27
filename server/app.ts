@@ -9,6 +9,7 @@ import {
   generateQuestionGuide,
   generateResearchTemplate,
   generateSurveyFromItem,
+  isGeminiApiKeyConfigured,
   summarizeResearchText,
   transcribeInterviewAudio,
 } from './ai.ts';
@@ -20,21 +21,28 @@ import {
   type SseSession,
 } from './sse.ts';
 import {
+  ALL_QUESTION_TYPES,
   createSurvey,
   createSyncWorkspace,
+  deleteSurvey,
   exportSurveyCsv,
   getManagedSurvey,
   getPublicSurvey,
   getResearchEventsSince,
   getServerlessSyncPresence,
   getSyncWorkspace,
+  isOptionQuestionType,
   normalizeSyncId,
+  restoreSurvey,
   setSurveyActive,
   submitSurveyResponse,
+  updateSurvey,
   updateSyncWorkspace,
   type DeviceType,
+  type QuestionType,
   type StoredWorkspace,
   type SurveyQuestion,
+  type SurveyWriteInput,
   type SyncPayload,
 } from './storage.ts';
 
@@ -95,6 +103,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     runtime: isServerlessRuntime() ? 'serverless' : 'server',
+    aiConfigured: isGeminiApiKeyConfigured(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -109,8 +118,8 @@ const DEFAULT_SURVEY_INTRO =
   '안녕하세요. 본 설문은 서비스 개선 및 고객 경험 검증을 위한 짧은 설문(약 2~3분 소요)입니다. 모든 응답은 연구 목적 외에는 사용되지 않으며, 원하실 경우 언제든 참여를 중단하실 수 있습니다.';
 
 function validateSurveyQuestions(raw: unknown): { ok: true; questions: SurveyQuestion[] } | { ok: false; error: string } {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 20) {
-    return { ok: false, error: '문항은 1개에서 20개 사이로 작성해 주세요.' };
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 30) {
+    return { ok: false, error: '문항은 1개에서 30개 사이로 작성해 주세요.' };
   }
   const questions: SurveyQuestion[] = [];
   for (let i = 0; i < raw.length; i++) {
@@ -119,16 +128,21 @@ function validateSurveyQuestions(raw: unknown): { ok: true; questions: SurveyQue
     if (!label) {
       return { ok: false, error: `${i + 1}번 질문 내용을 입력해 주세요.` };
     }
-    const type = q?.type === 'choice' || q?.type === 'scale' || q?.type === 'text' ? q.type : 'text';
+    const rawType = String(q?.type ?? '');
+    const type: QuestionType = (ALL_QUESTION_TYPES as readonly string[]).includes(rawType)
+      ? (rawType as QuestionType)
+      : 'text';
     const rawOptions =
-      type === 'choice' && Array.isArray(q?.options)
+      isOptionQuestionType(type) && Array.isArray(q?.options)
         ? q.options.map((o) => String(o).trim()).filter(Boolean)
         : [];
     const options = Array.from(new Set(rawOptions)).slice(0, 10);
-    if (type === 'choice' && options.length < 2) {
-      return { ok: false, error: `${i + 1}번 객관식 문항은 선택지를 2개 이상 입력해 주세요.` };
+    if (isOptionQuestionType(type) && options.length < 2) {
+      return { ok: false, error: `${i + 1}번 선택형 문항은 선택지를 2개 이상 입력해 주세요.` };
     }
+    const qId = typeof q?.id === 'string' && q.id.trim() ? q.id.trim().slice(0, 40) : undefined;
     questions.push({
+      ...(qId ? { id: qId } : {}),
       label,
       type,
       required: Boolean(q?.required),
@@ -138,22 +152,44 @@ function validateSurveyQuestions(raw: unknown): { ok: true; questions: SurveyQue
   return { ok: true, questions };
 }
 
-// Create & publish survey
+function parseSurveyWriteInput(
+  body: Record<string, unknown> | undefined,
+): { ok: true; input: SurveyWriteInput } | { ok: false; error: string } {
+  const title = String(body?.title ?? '').trim().slice(0, 100);
+  if (!title) {
+    return { ok: false, error: '설문 제목을 입력해 주세요.' };
+  }
+  const validated = validateSurveyQuestions(body?.questions);
+  if (!validated.ok) {
+    return { ok: false, error: validated.error };
+  }
+  const rawIntro = String(body?.intro ?? '').trim().slice(0, 3000);
+  return {
+    ok: true,
+    input: {
+      title,
+      description: String(body?.description ?? '').trim().slice(0, 1000),
+      targetAudience: String(body?.targetAudience ?? '').trim().slice(0, 200),
+      surveyPeriod: String(body?.surveyPeriod ?? '').trim().slice(0, 120),
+      intro: rawIntro || DEFAULT_SURVEY_INTRO,
+      outro: String(body?.outro ?? '').trim().slice(0, 1500),
+      questions: validated.questions,
+      isDraft: Boolean(body?.isDraft),
+      active: body?.active === undefined ? !Boolean(body?.isDraft) : Boolean(body?.active),
+      preventDuplicate: body?.preventDuplicate === undefined ? true : Boolean(body?.preventDuplicate),
+    },
+  };
+}
+
+// Create & save/publish survey
 app.post('/api/research/surveys', async (req, res) => {
   try {
-    const title = String(req.body?.title ?? '').trim().slice(0, 100);
-    const rawIntro = String(req.body?.intro ?? '').trim().slice(0, 3000);
-    const intro = rawIntro || DEFAULT_SURVEY_INTRO;
-    if (!title) {
-      res.status(400).json({ error: '설문 제목을 입력해 주세요.' });
+    const parsed = parseSurveyWriteInput(req.body as Record<string, unknown> | undefined);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
       return;
     }
-    const validated = validateSurveyQuestions(req.body?.questions);
-    if (!validated.ok) {
-      res.status(400).json({ error: validated.error });
-      return;
-    }
-    const created = await createSurvey({ title, intro, questions: validated.questions });
+    const created = await createSurvey(parsed.input);
     res.status(201).json(created);
   } catch (error) {
     const message = error instanceof Error ? error.message : '설문을 저장하지 못했어요.';
@@ -219,18 +255,28 @@ app.post('/api/research/analyze-interview', async (req, res) => {
   }
 });
 
-// AI Survey Generator: generate editable survey title, intro, and questions from item
+// AI Survey Generator: generate editable survey title, description, intro, outro, and questions
 app.post('/api/research/generate-survey', async (req, res) => {
   try {
     const item = String(req.body?.item ?? '').trim().slice(0, 300);
+    const purpose = String(req.body?.purpose ?? '').trim().slice(0, 350);
     const audience = String(req.body?.audience ?? '').trim().slice(0, 200);
+    const coreContent = String(req.body?.coreContent ?? '').trim().slice(0, 600);
     const goal = String(req.body?.goal ?? '').trim().slice(0, 200);
+    const questionCount = Math.max(4, Math.min(12, Math.round(Number(req.body?.questionCount) || 6)));
 
-    if (item.length < 3) {
-      res.status(400).json({ error: '아이템 설명을 3자 이상 입력해 주세요.' });
+    if (item.length < 3 && purpose.length < 3) {
+      res.status(400).json({ error: '아이템 또는 조사 목적을 3자 이상 입력해 주세요.' });
       return;
     }
-    const surveyDraft = await generateSurveyFromItem({ item, audience, goal });
+    const surveyDraft = await generateSurveyFromItem({
+      item: item || purpose,
+      purpose,
+      audience,
+      coreContent,
+      goal,
+      questionCount,
+    });
     res.json(surveyDraft);
   } catch (error) {
     const status = error instanceof AiApiError ? error.status : 500;
@@ -486,7 +532,8 @@ app.get('/api/research/events', async (req, res) => {
 app.post('/api/research/surveys/:id/responses', async (req, res) => {
   const consent = req.body?.consent === true;
   const answers = Array.isArray(req.body?.answers) ? req.body.answers.map((a: unknown) => String(a ?? '')) : [];
-  const result = await submitSurveyResponse(req.params.id, { consent, answers });
+  const clientToken = String(req.body?.clientToken ?? req.header('x-client-token') ?? '').trim().slice(0, 128);
+  const result = await submitSurveyResponse(req.params.id, { consent, answers, clientToken });
   if ('error' in result) {
     res.status(result.status).json({ error: result.error });
     return;
@@ -520,6 +567,77 @@ app.get('/api/research/manage/:id', async (req, res) => {
     return;
   }
   res.json(result.data);
+});
+
+// Manage survey: update title, metadata, questions, draft/publish state
+app.put('/api/research/manage/:id', async (req, res) => {
+  try {
+    const key = extractBearer(req.headers.authorization);
+    if (!key) {
+      res.status(401).json({ error: '설문 관리 권한이 필요해요.' });
+      return;
+    }
+    const parsed = parseSurveyWriteInput(req.body as Record<string, unknown> | undefined);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const result = await updateSurvey(req.params.id, key, parsed.input);
+    if (result.status === 404) {
+      res.status(404).json({ error: '설문을 찾을 수 없어요.' });
+      return;
+    }
+    if (result.status === 403) {
+      res.status(403).json({ error: '설문 관리 키가 일치하지 않아요.' });
+      return;
+    }
+    broadcastResearchEvent('survey-updated', { surveyId: req.params.id, active: result.data.active }, result.event?.seq);
+    res.json(result.data);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '설문을 수정하지 못했어요.';
+    res.status(500).json({ error: message });
+  }
+});
+
+// Manage survey: restore snapshot on ephemeral serverless cold start if missing
+app.post('/api/research/manage/:id/restore', async (req, res) => {
+  try {
+    const key = extractBearer(req.headers.authorization);
+    if (!key) {
+      res.status(401).json({ error: '설문 관리 권한이 필요해요.' });
+      return;
+    }
+    const parsed = parseSurveyWriteInput(req.body as Record<string, unknown> | undefined);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const result = await restoreSurvey(req.params.id, key, parsed.input);
+    res.status(result.status).json(result.data);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '설문 복원에 실패했어요.';
+    res.status(500).json({ error: message });
+  }
+});
+
+// Manage survey: delete survey and responses
+app.delete('/api/research/manage/:id', async (req, res) => {
+  const key = extractBearer(req.headers.authorization);
+  if (!key) {
+    res.status(401).json({ error: '설문 관리 권한이 필요해요.' });
+    return;
+  }
+  const result = await deleteSurvey(req.params.id, key);
+  if (result.status === 404) {
+    res.status(404).json({ error: '설문을 찾을 수 없어요.' });
+    return;
+  }
+  if (result.status === 403) {
+    res.status(403).json({ error: '설문 관리 키가 일치하지 않아요.' });
+    return;
+  }
+  broadcastResearchEvent('survey-updated', { surveyId: req.params.id, active: false }, result.event?.seq);
+  res.json({ ok: true, id: req.params.id });
 });
 
 // Manage survey: toggle active state

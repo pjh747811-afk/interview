@@ -2,12 +2,54 @@ export const groups = ['핵심 타겟', '대안 사용자', '이탈/비사용'] 
 export const statuses = ['섭외 대기', '컨택 중', '일정 확정', '완료', '거절/보류'] as const;
 
 export const types = {
-  text: '서술형',
-  choice: '객관식',
-  scale: '5점 척도',
+  choice: '객관식 단일 선택',
+  multiple_choice: '객관식 복수 선택',
+  short_text: '주관식 단답형',
+  text: '주관식 장문형',
+  scale: '5점 리커트 척도',
+  likert_7: '7점 리커트 척도',
+  satisfaction: '만족도 평가',
+  ranking: '순위 선택',
 } as const;
 
 export type QuestionType = keyof typeof types;
+
+export function isOptionQuestionType(type: QuestionType): boolean {
+  return type === 'choice' || type === 'multiple_choice' || type === 'ranking';
+}
+
+export function isScaleQuestionType(type: QuestionType): boolean {
+  return type === 'scale' || type === 'likert_7' || type === 'satisfaction';
+}
+
+export function isTextQuestionType(type: QuestionType): boolean {
+  return type === 'short_text' || type === 'text';
+}
+
+export function getScaleMax(type: QuestionType): number {
+  return type === 'likert_7' ? 7 : 5;
+}
+
+export function getScaleAnchors(type: QuestionType): { minLabel: string; maxLabel: string } {
+  if (type === 'satisfaction') {
+    return { minLabel: '1 매우 불만족', maxLabel: '5 매우 만족' };
+  }
+  if (type === 'likert_7') {
+    return { minLabel: '1 전혀 그렇지 않다', maxLabel: '7 매우 그렇다' };
+  }
+  return { minLabel: '1 전혀 그렇지 않다', maxLabel: '5 매우 그렇다' };
+}
+
+export function splitMultiAnswer(raw: string): string[] {
+  return raw
+    .split(/\s*\|\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function parseRankingAnswer(raw: string): string[] {
+  return splitMultiAnswer(raw).map((entry) => entry.replace(/^\d+\s*위\s*:\s*/, '').trim());
+}
 
 export interface Person {
   id: string;
@@ -23,6 +65,7 @@ export interface Person {
 }
 
 export interface Question {
+  id?: string;
   label: string;
   type: QuestionType;
   required: boolean;
@@ -32,10 +75,17 @@ export interface Question {
 export interface Survey {
   id: string;
   title: string;
+  description?: string;
+  targetAudience?: string;
+  surveyPeriod?: string;
   intro: string;
+  outro?: string;
   questions: Question[];
   active: boolean;
+  isDraft?: boolean;
+  preventDuplicate?: boolean;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface SurveyResponseRow {
@@ -53,6 +103,7 @@ export interface SurveyKey {
   id: string;
   key: string;
   title: string;
+  snapshot?: Survey;
 }
 
 export interface SurveyKeyword {
@@ -77,4 +128,3 @@ export const interviewPrompts = [
   '[대체재 불만] 기존 해결 방식이나 경쟁 제품·서비스에서 가장 답답하거나 비싸다고 느낀 부분은 무엇인가요?',
   '[지출·행동 검증] 이 불편을 줄이기 위해 직접 비용을 지출하거나 다른 도구를 탐색해 본 경험이 있나요?',
 ];
-

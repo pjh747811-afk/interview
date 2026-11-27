@@ -1,4 +1,15 @@
-import type { Question, SurveyKeyword, SurveyResponseRow, SurveySummary } from './research';
+import {
+  getScaleMax,
+  isOptionQuestionType,
+  isScaleQuestionType,
+  isTextQuestionType,
+  parseRankingAnswer,
+  splitMultiAnswer,
+  type Question,
+  type SurveyKeyword,
+  type SurveyResponseRow,
+  type SurveySummary,
+} from './research';
 
 export interface DistributionBucket {
   label: string;
@@ -15,6 +26,13 @@ export interface QuestionDistribution {
   buckets: DistributionBucket[];
   averageScore?: number;
   medianScore?: number;
+  scaleMax?: number;
+  rankingStats?: Array<{
+    option: string;
+    firstPlaceCount: number;
+    averageRank: number;
+    mentions: number;
+  }>;
   textSamples?: string[];
   avgLength?: number;
 }
@@ -210,10 +228,87 @@ export function computeQuestionDistributions(
       };
     }
 
-    if (q.type === 'scale') {
-      const nums = nonEmpty.map(Number).filter((n) => Number.isFinite(n) && n >= 1 && n <= 5);
+    if (q.type === 'multiple_choice') {
+      const counts = new Map<string, number>();
+      for (const opt of q.options) {
+        counts.set(opt, 0);
+      }
+      for (const ans of nonEmpty) {
+        const selected = Array.from(new Set(splitMultiAnswer(ans)));
+        for (const opt of selected) {
+          counts.set(opt, (counts.get(opt) ?? 0) + 1);
+        }
+      }
+      const denom = nonEmpty.length || 1;
+      const buckets: DistributionBucket[] = Array.from(counts.entries()).map(([label, count]) => ({
+        label,
+        count,
+        pct: Math.round((count / denom) * 100),
+      }));
+
+      return {
+        questionIndex: qIdx,
+        label: q.label,
+        type: q.type,
+        answeredCount: nonEmpty.length,
+        totalCount: responses.length,
+        buckets,
+      };
+    }
+
+    if (q.type === 'ranking') {
+      const statsMap = new Map<string, { firstCount: number; rankSum: number; mentions: number }>();
+      for (const opt of q.options) {
+        statsMap.set(opt, { firstCount: 0, rankSum: 0, mentions: 0 });
+      }
+      for (const ans of nonEmpty) {
+        const ranked = parseRankingAnswer(ans);
+        ranked.forEach((opt, rankIdx) => {
+          const entry = statsMap.get(opt) ?? { firstCount: 0, rankSum: 0, mentions: 0 };
+          if (rankIdx === 0) entry.firstCount += 1;
+          entry.rankSum += rankIdx + 1;
+          entry.mentions += 1;
+          statsMap.set(opt, entry);
+        });
+      }
+      const denom = nonEmpty.length || 1;
+      const rankingStats = Array.from(statsMap.entries())
+        .map(([option, st]) => ({
+          option,
+          firstPlaceCount: st.firstCount,
+          averageRank: st.mentions ? Number((st.rankSum / st.mentions).toFixed(2)) : 0,
+          mentions: st.mentions,
+        }))
+        .sort((a, b) => {
+          if (a.averageRank === 0 && b.averageRank === 0) return 0;
+          if (a.averageRank === 0) return 1;
+          if (b.averageRank === 0) return -1;
+          return a.averageRank - b.averageRank || b.firstPlaceCount - a.firstPlaceCount;
+        });
+
+      const buckets: DistributionBucket[] = rankingStats.map((st) => ({
+        label: st.averageRank > 0 ? `${st.option} (평균 ${st.averageRank}위)` : st.option,
+        count: st.firstPlaceCount,
+        pct: Math.round((st.firstPlaceCount / denom) * 100),
+      }));
+
+      return {
+        questionIndex: qIdx,
+        label: q.label,
+        type: q.type,
+        answeredCount: nonEmpty.length,
+        totalCount: responses.length,
+        buckets,
+        rankingStats,
+      };
+    }
+
+    if (isScaleQuestionType(q.type)) {
+      const scaleMax = getScaleMax(q.type);
+      const nums = nonEmpty.map(Number).filter((n) => Number.isFinite(n) && n >= 1 && n <= scaleMax);
       const denom = nums.length || 1;
-      const buckets: DistributionBucket[] = [5, 4, 3, 2, 1].map((score) => {
+      const scores = Array.from({ length: scaleMax }, (_, idx) => scaleMax - idx);
+      const buckets: DistributionBucket[] = scores.map((score) => {
         const count = nums.filter((n) => n === score).length;
         return {
           label: `${score}점`,
@@ -240,10 +335,11 @@ export function computeQuestionDistributions(
         buckets,
         averageScore,
         medianScore,
+        scaleMax,
       };
     }
 
-    // Text question: bucket by answer length distribution
+    // Text question (short_text / text): bucket by answer length distribution
     const lengths = nonEmpty.map((a) => a.length);
     const avgLength = lengths.length ? Math.round(lengths.reduce((a, b) => a + b, 0) / lengths.length) : 0;
     const shortCount = lengths.filter((l) => l <= 20).length;
@@ -315,12 +411,12 @@ export function extractSurveyKeywords(
   if (!responses.length) return [];
 
   const textIndices = questions
-    .map((q, idx) => (q.type === 'text' ? idx : -1))
+    .map((q, idx) => (isTextQuestionType(q.type) ? idx : -1))
     .filter((idx) => idx >= 0);
   const targetIndices =
     textIndices.length > 0
       ? textIndices
-      : questions.map((q, idx) => (q.type === 'choice' ? idx : -1)).filter((idx) => idx >= 0);
+      : questions.map((q, idx) => (isOptionQuestionType(q.type) ? idx : -1)).filter((idx) => idx >= 0);
 
   const tokenMap = new Map<
     string,
@@ -340,7 +436,6 @@ export function extractSurveyKeywords(
     for (const raw of rawTokens) {
       const normalized = normalizeToken(raw);
       if (normalized.length < 2 || STOPWORDS.has(normalized)) continue;
-      // Count total occurrences across responses
       const entry = tokenMap.get(normalized) ?? {
         count: 0,
         responseSet: new Set<number>(),
@@ -376,7 +471,6 @@ export function extractSurveyKeywords(
     };
   });
 
-  // Include AI-only compound keywords (e.g., "가격 부담") if they match any responses
   if (aiKeywords?.length) {
     for (const ak of aiKeywords) {
       const key = ak.word.trim().toLowerCase();
@@ -407,8 +501,12 @@ export function extractSurveyKeywords(
 }
 
 export function computeOverallScaleAverage(distributions: QuestionDistribution[]): number | null {
-  const scaleQuestions = distributions.filter((d) => d.type === 'scale' && d.answeredCount > 0);
+  const scaleQuestions = distributions.filter((d) => isScaleQuestionType(d.type) && d.answeredCount > 0);
   if (!scaleQuestions.length) return null;
-  const sum = scaleQuestions.reduce((acc, q) => acc + (q.averageScore ?? 0), 0);
+  const sum = scaleQuestions.reduce((acc, q) => {
+    const scaleMax = q.scaleMax ?? getScaleMax(q.type);
+    const normalized5 = ((q.averageScore ?? 0) / scaleMax) * 5;
+    return acc + normalized5;
+  }, 0);
   return Number((sum / scaleQuestions.length).toFixed(2));
 }

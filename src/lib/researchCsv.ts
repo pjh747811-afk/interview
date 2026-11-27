@@ -1,6 +1,15 @@
 import type { VoiceAnswer } from './interviewAudio';
 import type { InterviewAnalysis, QuestionGuide } from './questionGuide';
-import { types, type Person, type SurveyAnalysis, type SurveySummary } from './research';
+import {
+  getScaleMax,
+  isOptionQuestionType,
+  isScaleQuestionType,
+  isTextQuestionType,
+  types,
+  type Person,
+  type SurveyAnalysis,
+  type SurveySummary,
+} from './research';
 import type { ResearchTemplate } from './researchTemplates';
 import type {
   ExtractedKeyword,
@@ -329,10 +338,12 @@ export function exportSurveyAnalyticsCsv(input: {
 
   for (const dist of distributions) {
     const statText =
-      dist.type === 'scale' && dist.averageScore
-        ? `평균 ${dist.averageScore.toFixed(2)} / 중앙 ${dist.medianScore ?? 0}`
-        : dist.type === 'text' && dist.avgLength !== undefined
+      isScaleQuestionType(dist.type) && dist.averageScore
+        ? `평균 ${dist.averageScore.toFixed(2)}/${dist.scaleMax ?? getScaleMax(dist.type)} · 중앙 ${dist.medianScore ?? 0}`
+        : isTextQuestionType(dist.type) && dist.avgLength !== undefined
         ? `평균 길이 ${dist.avgLength}자`
+        : dist.type === 'ranking' && dist.rankingStats?.length
+        ? dist.rankingStats.map((r) => `${r.option}: 평균 ${r.averageRank || '-'}위`).join(', ')
         : '';
     for (const bucket of dist.buckets) {
       rows.push([
@@ -346,7 +357,7 @@ export function exportSurveyAnalyticsCsv(input: {
         statText,
       ]);
     }
-    if (dist.type === 'text' && dist.textSamples && dist.textSamples.length > 0) {
+    if (isTextQuestionType(dist.type) && dist.textSamples && dist.textSamples.length > 0) {
       dist.textSamples.forEach((txt, sIdx) => {
         rows.push([
           `Q${dist.questionIndex + 1} 서술응답`,
@@ -604,7 +615,11 @@ export function exportResearchTemplateCsv(template: ResearchTemplate): string {
       `${idx + 1}. ${types[q.type]}`,
       '',
       q.label,
-      q.type === 'choice' ? q.options.join(' / ') : q.type === 'scale' ? '1~5점 척도' : '자유 서술',
+      isOptionQuestionType(q.type)
+        ? q.options.join(' / ')
+        : isScaleQuestionType(q.type)
+        ? `1~${getScaleMax(q.type)}점 척도`
+        : '자유 서술',
       q.required ? '필수' : '선택',
     ]);
   });

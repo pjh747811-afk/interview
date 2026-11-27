@@ -4,9 +4,33 @@ import { readFile, rename, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-export type QuestionType = 'text' | 'choice' | 'scale';
+export type QuestionType =
+  | 'choice'
+  | 'multiple_choice'
+  | 'short_text'
+  | 'text'
+  | 'scale'
+  | 'likert_7'
+  | 'satisfaction'
+  | 'ranking';
+
+export const ALL_QUESTION_TYPES: readonly QuestionType[] = [
+  'choice',
+  'multiple_choice',
+  'short_text',
+  'text',
+  'scale',
+  'likert_7',
+  'satisfaction',
+  'ranking',
+] as const;
+
+export function isOptionQuestionType(type: QuestionType): boolean {
+  return type === 'choice' || type === 'multiple_choice' || type === 'ranking';
+}
 
 export interface SurveyQuestion {
+  id?: string;
   label: string;
   type: QuestionType;
   required: boolean;
@@ -17,10 +41,31 @@ export interface StoredSurvey {
   id: string;
   ownerHash: string;
   title: string;
+  description?: string;
+  targetAudience?: string;
+  surveyPeriod?: string;
   intro: string;
+  outro?: string;
   questions: SurveyQuestion[];
   active: boolean;
+  isDraft?: boolean;
+  preventDuplicate?: boolean;
+  submittedTokens?: string[];
   createdAt: string;
+  updatedAt?: string;
+}
+
+export interface SurveyWriteInput {
+  title: string;
+  description?: string;
+  targetAudience?: string;
+  surveyPeriod?: string;
+  intro: string;
+  outro?: string;
+  questions: SurveyQuestion[];
+  active?: boolean;
+  isDraft?: boolean;
+  preventDuplicate?: boolean;
 }
 
 export interface StoredResponse {
@@ -71,7 +116,13 @@ interface ResearchDatabase {
   events?: ResearchEventRecord[];
 }
 
-const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.NOW_REGION);
+const IS_VERCEL = Boolean(
+  process.env.VERCEL ||
+    process.env.VERCEL_ENV ||
+    process.env.VERCEL_REGION ||
+    process.env.NOW_REGION ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME,
+);
 const LOCAL_DATA_DIR = path.resolve(process.cwd(), '.data');
 const TMP_DATA_DIR = path.join(os.tmpdir(), 'researchlab-data');
 let activeDataDir = IS_VERCEL ? TMP_DATA_DIR : LOCAL_DATA_DIR;
@@ -188,7 +239,7 @@ async function readDb(): Promise<ResearchDatabase> {
   if (memoryDb) {
     return memoryDb;
   }
-  return { surveys: [], responses: [], workspaces: {} };
+  return { surveys: [], responses: [], workspaces: {}, eventSeq: 0, events: [] };
 }
 
 async function persistDbToDisk(db: ResearchDatabase): Promise<void> {
@@ -237,34 +288,83 @@ export function verifyOwnerKey(providedKey: string, expectedHash: string): boole
   return timingSafeEqual(actual, expected);
 }
 
-export async function createSurvey(input: {
-  title: string;
-  intro: string;
-  questions: SurveyQuestion[];
-}): Promise<{ id: string; key: string; title: string }> {
+function toPublicSurvey(survey: StoredSurvey): Omit<StoredSurvey, 'ownerHash' | 'submittedTokens'> {
+  const { ownerHash: _o, submittedTokens: _t, ...rest } = survey;
+  return rest;
+}
+
+export async function createSurvey(
+  input: SurveyWriteInput,
+): Promise<{ id: string; key: string; title: string; survey: Omit<StoredSurvey, 'ownerHash' | 'submittedTokens'> }> {
   const id = randomBytes(6).toString('base64url');
   const key = randomBytes(24).toString('base64url');
+  const now = new Date().toISOString();
+  const isDraft = Boolean(input.isDraft);
   const survey: StoredSurvey = {
     id,
     ownerHash: hashOwnerKey(key),
     title: input.title,
+    description: input.description ?? '',
+    targetAudience: input.targetAudience ?? '',
+    surveyPeriod: input.surveyPeriod ?? '',
     intro: input.intro,
+    outro: input.outro ?? '',
     questions: input.questions,
-    active: true,
-    createdAt: new Date().toISOString(),
+    active: isDraft ? false : input.active !== false,
+    isDraft,
+    preventDuplicate: input.preventDuplicate !== false,
+    submittedTokens: [],
+    createdAt: now,
+    updatedAt: now,
   };
   await mutateDb((db) => {
     db.surveys.unshift(survey);
   });
-  return { id, key, title: survey.title };
+  return { id, key, title: survey.title, survey: toPublicSurvey(survey) };
 }
 
-export async function getPublicSurvey(id: string): Promise<Omit<StoredSurvey, 'ownerHash'> | null> {
+export async function restoreSurvey(
+  id: string,
+  ownerKey: string,
+  input: SurveyWriteInput,
+): Promise<{ status: 200 | 201; data: Omit<StoredSurvey, 'ownerHash' | 'submittedTokens'> }> {
+  const cleanId = id.trim().slice(0, 32);
+  return mutateDb((db) => {
+    const existing = db.surveys.find((s) => s.id === cleanId);
+    if (existing) {
+      return { status: 200 as const, data: toPublicSurvey(existing) };
+    }
+    const now = new Date().toISOString();
+    const isDraft = Boolean(input.isDraft);
+    const survey: StoredSurvey = {
+      id: cleanId,
+      ownerHash: hashOwnerKey(ownerKey),
+      title: input.title,
+      description: input.description ?? '',
+      targetAudience: input.targetAudience ?? '',
+      surveyPeriod: input.surveyPeriod ?? '',
+      intro: input.intro,
+      outro: input.outro ?? '',
+      questions: input.questions,
+      active: isDraft ? false : input.active !== false,
+      isDraft,
+      preventDuplicate: input.preventDuplicate !== false,
+      submittedTokens: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.surveys.unshift(survey);
+    return { status: 201 as const, data: toPublicSurvey(survey) };
+  });
+}
+
+export async function getPublicSurvey(
+  id: string,
+): Promise<Omit<StoredSurvey, 'ownerHash' | 'submittedTokens'> | null> {
   const db = await readDb();
   const survey = db.surveys.find((s) => s.id === id);
   if (!survey) return null;
-  const { ownerHash: _, ...rest } = survey;
-  return rest;
+  return toPublicSurvey(survey);
 }
 
 export async function getManagedSurvey(id: string, ownerKey: string) {
@@ -276,11 +376,10 @@ export async function getManagedSurvey(id: string, ownerKey: string) {
     .filter((r) => r.surveyId === id)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-  const { ownerHash: _, ...publicSurvey } = survey;
   return {
     status: 200 as const,
     data: {
-      ...publicSurvey,
+      ...toPublicSurvey(survey),
       count: responses.length,
       responses: responses.map((r) => ({
         id: r.id,
@@ -291,52 +390,179 @@ export async function getManagedSurvey(id: string, ownerKey: string) {
   };
 }
 
+export async function updateSurvey(id: string, ownerKey: string, input: SurveyWriteInput) {
+  return mutateDb((db) => {
+    const survey = db.surveys.find((s) => s.id === id);
+    if (!survey) return { status: 404 as const };
+    if (!verifyOwnerKey(ownerKey, survey.ownerHash)) return { status: 403 as const };
+
+    const isDraft = Boolean(input.isDraft);
+    survey.title = input.title;
+    survey.description = input.description ?? '';
+    survey.targetAudience = input.targetAudience ?? '';
+    survey.surveyPeriod = input.surveyPeriod ?? '';
+    survey.intro = input.intro;
+    survey.outro = input.outro ?? '';
+    survey.questions = input.questions;
+    survey.isDraft = isDraft;
+    survey.active = isDraft ? false : input.active !== false;
+    if (typeof input.preventDuplicate === 'boolean') {
+      survey.preventDuplicate = input.preventDuplicate;
+    }
+    survey.updatedAt = new Date().toISOString();
+
+    const event = appendResearchEvent(db, {
+      type: 'survey-updated',
+      surveyId: id,
+      active: survey.active,
+      createdAt: survey.updatedAt,
+    });
+    return { status: 200 as const, data: toPublicSurvey(survey), event };
+  });
+}
+
+export async function deleteSurvey(id: string, ownerKey: string) {
+  return mutateDb((db) => {
+    const idx = db.surveys.findIndex((s) => s.id === id);
+    if (idx < 0) return { status: 404 as const };
+    if (!verifyOwnerKey(ownerKey, db.surveys[idx].ownerHash)) return { status: 403 as const };
+    db.surveys.splice(idx, 1);
+    db.responses = db.responses.filter((r) => r.surveyId !== id);
+    const event = appendResearchEvent(db, {
+      type: 'survey-updated',
+      surveyId: id,
+      active: false,
+      createdAt: new Date().toISOString(),
+    });
+    return { status: 200 as const, event };
+  });
+}
+
 export async function setSurveyActive(id: string, ownerKey: string, active: boolean) {
   return mutateDb((db) => {
     const survey = db.surveys.find((s) => s.id === id);
     if (!survey) return { status: 404 as const };
     if (!verifyOwnerKey(ownerKey, survey.ownerHash)) return { status: 403 as const };
+    if (active) survey.isDraft = false;
     survey.active = active;
+    survey.updatedAt = new Date().toISOString();
     const event = appendResearchEvent(db, {
       type: 'survey-updated',
       surveyId: id,
       active,
-      createdAt: new Date().toISOString(),
+      createdAt: survey.updatedAt,
     });
-    const { ownerHash: _, ...rest } = survey;
-    return { status: 200 as const, data: rest, event };
+    return { status: 200 as const, data: toPublicSurvey(survey), event };
   });
+}
+
+function validateAnswerForQuestion(
+  q: SurveyQuestion,
+  rawInput: string,
+  index: number,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const maxLen = q.type === 'short_text' ? 300 : 1500;
+  const raw = rawInput.trim().slice(0, maxLen);
+
+  if (q.required && !raw) {
+    return { ok: false, error: `${index + 1}번 필수 문항에 응답해 주세요.` };
+  }
+  if (!raw) {
+    return { ok: true, value: '' };
+  }
+
+  if (q.type === 'scale' || q.type === 'satisfaction') {
+    if (!['1', '2', '3', '4', '5'].includes(raw)) {
+      return { ok: false, error: `${index + 1}번 문항은 1~5점 사이로 선택해 주세요.` };
+    }
+    return { ok: true, value: raw };
+  }
+
+  if (q.type === 'likert_7') {
+    if (!['1', '2', '3', '4', '5', '6', '7'].includes(raw)) {
+      return { ok: false, error: `${index + 1}번 문항은 1~7점 사이로 선택해 주세요.` };
+    }
+    return { ok: true, value: raw };
+  }
+
+  if (q.type === 'choice') {
+    if (!q.options.includes(raw)) {
+      return { ok: false, error: `${index + 1}번 선택지가 올바르지 않아요.` };
+    }
+    return { ok: true, value: raw };
+  }
+
+  if (q.type === 'multiple_choice') {
+    const selected = raw
+      .split(/\s*\|\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const uniqueSelected = Array.from(new Set(selected));
+    if (q.required && uniqueSelected.length === 0) {
+      return { ok: false, error: `${index + 1}번 필수 문항에서 1개 이상 선택해 주세요.` };
+    }
+    for (const item of uniqueSelected) {
+      if (!q.options.includes(item)) {
+        return { ok: false, error: `${index + 1}번 복수 선택 항목에 올바르지 않은 값이 포함되어 있어요.` };
+      }
+    }
+    return { ok: true, value: uniqueSelected.join(' | ') };
+  }
+
+  if (q.type === 'ranking') {
+    const entries = raw
+      .split(/\s*\|\s*/)
+      .map((s) => s.replace(/^\d+\s*위\s*:\s*/, '').trim())
+      .filter(Boolean);
+    const uniqueRanked = Array.from(new Set(entries));
+    if (q.required && uniqueRanked.length === 0) {
+      return { ok: false, error: `${index + 1}번 순위 선택 문항의 순위를 지정해 주세요.` };
+    }
+    for (const item of uniqueRanked) {
+      if (!q.options.includes(item)) {
+        return { ok: false, error: `${index + 1}번 순위 선택 항목이 올바르지 않아요.` };
+      }
+    }
+    const formatted = uniqueRanked.map((item, rankIdx) => `${rankIdx + 1}위: ${item}`).join(' | ');
+    return { ok: true, value: formatted };
+  }
+
+  return { ok: true, value: raw };
 }
 
 export async function submitSurveyResponse(
   id: string,
-  input: { consent: boolean; answers: string[] },
+  input: { consent: boolean; answers: string[]; clientToken?: string },
 ) {
   return mutateDb((db) => {
     const survey = db.surveys.find((s) => s.id === id);
     if (!survey) return { status: 404 as const, error: '설문을 찾을 수 없어요.' };
+    if (survey.isDraft) return { status: 409 as const, error: '아직 공개되지 않은 임시 저장 설문이에요.' };
     if (!survey.active) return { status: 409 as const, error: '이 설문은 응답 접수를 종료했어요.' };
     if (input.consent !== true) {
       return { status: 400 as const, error: '자발적 참여 동의가 필요해요.' };
     }
+
+    const token = input.clientToken?.trim();
+    const tokenHash = token ? hashOwnerKey(`${id}:${token}`) : '';
+    if (survey.preventDuplicate && tokenHash && survey.submittedTokens?.includes(tokenHash)) {
+      return {
+        status: 409 as const,
+        error: '중복 제출 방지 정책에 따라 이미 이 설문에 응답을 제출하셨습니다.',
+      };
+    }
+
     if (!Array.isArray(input.answers) || input.answers.length !== survey.questions.length) {
       return { status: 400 as const, error: '모든 문항 응답 형식을 확인해 주세요.' };
     }
 
     const cleaned: string[] = [];
     for (let i = 0; i < survey.questions.length; i++) {
-      const q = survey.questions[i];
-      const raw = String(input.answers[i] ?? '').trim().slice(0, 1500);
-      if (q.required && !raw) {
-        return { status: 400 as const, error: `${i + 1}번 필수 문항에 응답해 주세요.` };
+      const validated = validateAnswerForQuestion(survey.questions[i], String(input.answers[i] ?? ''), i);
+      if (!validated.ok) {
+        return { status: 400 as const, error: validated.error };
       }
-      if (raw && q.type === 'scale' && !['1', '2', '3', '4', '5'].includes(raw)) {
-        return { status: 400 as const, error: `${i + 1}번 척도 점수가 올바르지 않아요.` };
-      }
-      if (raw && q.type === 'choice' && !q.options.includes(raw)) {
-        return { status: 400 as const, error: `${i + 1}번 선택지가 올바르지 않아요.` };
-      }
-      cleaned.push(raw);
+      cleaned.push(validated.value);
     }
 
     const response: StoredResponse = {
@@ -347,6 +573,11 @@ export async function submitSurveyResponse(
       createdAt: new Date().toISOString(),
     };
     db.responses.push(response);
+    if (survey.preventDuplicate && tokenHash) {
+      const tokens = Array.isArray(survey.submittedTokens) ? survey.submittedTokens : [];
+      tokens.push(tokenHash);
+      survey.submittedTokens = tokens.slice(-500);
+    }
     const event = appendResearchEvent(db, {
       type: 'survey-response',
       surveyId: id,

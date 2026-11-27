@@ -3,7 +3,7 @@ import { Check, Copy, Download, FileText, Sparkles } from 'lucide-react';
 import { api, demoStore } from '../lib/api';
 import { listAllVoiceAnswers, type VoiceAnswer } from '../lib/interviewAudio';
 import { questionGuideKey, type QuestionGuide } from '../lib/questionGuide';
-import { types, type Person, type SurveySummary } from '../lib/research';
+import { getScaleMax, isScaleQuestionType, types, type Person, type SurveySummary } from '../lib/research';
 import { exportInsightReportCsv } from '../lib/researchCsv';
 import { computeQuestionDistributions } from '../lib/surveyAnalytics';
 import { saasUi } from './ResearchUI';
@@ -194,7 +194,10 @@ export function AiInsightReportPanel({
               .slice(0, 5)
               .map((b) => `${b.label}: ${b.count}명(${b.pct}%)`)
               .join(', ');
-            const avgText = d.type === 'scale' && d.averageScore ? ` [평균 ${d.averageScore.toFixed(2)}/5]` : '';
+            const avgText =
+              isScaleQuestionType(d.type) && d.averageScore
+                ? ` [평균 ${d.averageScore.toFixed(2)}/${d.scaleMax ?? getScaleMax(d.type)}]`
+                : '';
             return `Q${d.questionIndex + 1}(${types[d.type]}) ${d.label}${avgText} -> ${topBuckets || '집계 없음'}`;
           })
           .join('\n');
